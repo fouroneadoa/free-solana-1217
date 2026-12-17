@@ -62,6 +62,54 @@ def rsi(closes, k=14):
     return 100.0 - 100.0 / (1.0 + gain / loss)
 
 
+def clamp_notional(amount, cap):
+    """A buy notional as an int clamped to [0, cap]; 0 on unusable input.
+
+    The sizing math already keeps amounts inside the cap, so this only
+    guards the boundary (negative room, odd types) without ever changing
+    a well-formed amount.
+    """
+    try:
+        amount = int(amount)
+        cap = int(cap)
+    except (TypeError, ValueError):
+        return 0
+    if cap < 0:
+        cap = 0
+    return max(0, min(amount, cap))
+
+
+def validated_orders(orders, limit=16):
+    """The orders that are well-formed wire dicts, capped at ``limit``.
+
+    Every order this bot builds already passes (uppercase ticker, int
+    amount >= 0, slippage bps in range), so the list comes back unchanged;
+    the check only stops a malformed dict from ever reaching the shim,
+    where it would raise instead of being refused by the market.
+    """
+    out = []
+    for order in orders:
+        if not isinstance(order, dict):
+            continue
+        side = order.get("side")
+        symbol = order.get("symbol")
+        if side not in ("buy", "sell"):
+            continue
+        if not isinstance(symbol, str) or not symbol \
+                or symbol != symbol.upper() or not symbol.isalnum():
+            continue
+        amount = order.get("notional_quote_units" if side == "buy" else "qty")
+        if type(amount) is not int or amount < 0:
+            continue
+        bps = order.get("max_slippage_bps")
+        if type(bps) is not int or not 0 <= bps <= 10_000:
+            continue
+        out.append(order)
+        if len(out) >= limit:
+            break
+    return out
+
+
 class Rider:
     def __init__(self):
         self.history = {}      # symbol -> [close, ...] causal, warmup included
@@ -99,7 +147,9 @@ class Rider:
             nonlocal budget
             if sym in held or sym not in self.history or not self.history[sym]:
                 return False
-            amount = int(min(frac * equity, budget * 0.98, state.weight_room(sym)))
+            amount = clamp_notional(
+                int(min(frac * equity, budget * 0.98, state.weight_room(sym))),
+                budget)
             if amount < 50_000_000:  # $50 floor, well above the $1 minimum
                 return False
             orders.append({"side": "buy", "symbol": sym,
@@ -130,7 +180,7 @@ class Rider:
             for sym in BASKET:
                 buy(sym, BASKET_SIZE, "core")
             self.basket_on = True
-            return orders[:16]
+            return validated_orders(orders)
 
         idx6 = self.index_ret(6)
         idx12 = self.index_ret(12)
@@ -206,7 +256,7 @@ class Rider:
             for sym in PACE_SYMS:
                 buy(sym, PACE_SIZE, "pace")
 
-        return orders[:16]
+        return validated_orders(orders)
 
 
 _rider = Rider()
